@@ -1,5 +1,5 @@
 use crate::Marker;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 /// Incremental MessagePack parser that can parse incomplete messages,
 /// and report their estimated total length.
@@ -10,11 +10,9 @@ pub struct MessageLen {
     max_position: NonZeroUsize,
     /// Bytes read so far
     position: usize,
-    /// Stack of open arrays and maps
-    /// It is not a complete stack. Used only when resumption is needed.
+    /// Only ancestors with more siblings need to be saved.
     sequences_wip: Vec<Seq>,
-    /// Nesting of arrays and maps
-    current_depth: u16,
+    current: Seq,
     /// Configured limit
     max_depth: u16,
     /// Configured limit
@@ -54,8 +52,8 @@ impl MessageLen {
 
     /// * `max_depth` limits nesting of arrays and maps
     ///
-    /// * `max_len` is maximum size of any string, byte string, map, or array.
-    ///   For maps and arrays this is the number of items, not bytes.
+    /// * `max_len` is an exclusive limit on string, binary and extension payload
+    ///   bytes, or on array and map items. Map keys and values count separately.
     ///
     /// Messages can be both deep and wide, being `max_depth` * `max_len` in size.
     /// You should also limit the maximum byte size of the message (outside of this parser).
@@ -64,7 +62,7 @@ impl MessageLen {
         Self {
             max_position: NonZeroUsize::new(1).unwrap(),
             position: 0,
-            current_depth: 0,
+            current: Seq::default(),
             max_depth: max_depth.min(u16::MAX as _) as u16,
             max_len: max_len.min(u32::MAX as _) as u32,
             sequences_wip: Vec::new(),
@@ -105,233 +103,164 @@ impl MessageLen {
     ///   so it's safe to read the additional bytes without overshooting the end of the message.
     ///
     /// * `Err(LenError::ParseError)` — the end of the message cannot be determined, and this
-    ///   is a non-recoverable error. Any further calls to this function may return nonsense.
+    ///   is a non-recoverable error. Call [`Self::reset`] before parsing a new message.
     pub fn incremental_len(&mut self, mut next_message_fragment: &[u8]) -> Result<usize, LenError> {
         let data = &mut next_message_fragment;
-        let Some(wip) = self.wip.take() else {
-            return Ok(self.position); // must have succeded already
+        let Some(mut wip) = self.wip.take() else {
+            return Ok(self.position);
         };
-        match wip {
-            WIP::Data(Data { bytes_left }) => self.skip_data(data, bytes_left.get()),
-            WIP::MarkerLen(wip) => self.read_marker_with_len(data, wip),
-            WIP::NextMarker => self.read_one_item(data),
-            WIP::LimitExceeded => {
-                self.wip = Some(WIP::LimitExceeded); // put it back!
-                return Err(LenError::ParseError);
-            },
-        }.ok_or(LenError::Truncated(self.max_position))?;
+        // Only truncation installs a continuation. Any other error is terminal.
+        self.wip = Some(WIP::Invalid);
+        loop {
+            match wip {
+                WIP::Data(bytes_left) => self.skip_data(data, bytes_left),
+                WIP::MarkerLen(header) => self.read_marker_with_len(data, header),
+                WIP::NextMarker => self.read_one_item(data),
+                WIP::Invalid => return Err(LenError::ParseError),
+            }?;
 
-        while let Some(seq) = self.sequences_wip.pop() {
-            self.current_depth = seq.depth;
-            debug_assert!(self.wip.is_none());
-            self.read_sequence(data, seq.items_left.get() - 1).ok_or(LenError::Truncated(self.max_position))?;
+            if self.current.items_left == 0 {
+                let Some(parent) = self.sequences_wip.pop() else {
+                    self.wip = None;
+                    debug_assert!(self.max_position.get() <= self.position);
+                    return Ok(self.position);
+                };
+                self.current = parent;
+            }
+            self.require(self.current.items_left)?;
+            self.current.items_left -= 1;
+            wip = WIP::NextMarker;
         }
-        debug_assert!(self.wip.is_none());
-        debug_assert!(self.max_position.get() <= self.position);
-        Ok(self.position)
     }
 
     /// Forget all the state. The next call to `incremental_len` will assume it's the start of a new message.
     pub fn reset(&mut self) {
         self.max_position = NonZeroUsize::new(1).unwrap();
         self.position = 0;
-        self.current_depth = 0;
+        self.current = Seq::default();
         self.sequences_wip.clear();
         self.wip = Some(WIP::NextMarker);
     }
 
-    fn read_one_item(&mut self, data: &mut &[u8]) -> Option<()> {
-        debug_assert!(self.wip.is_none());
-        let marker = self.read_marker(data)?;
-        match marker {
-            Marker::FixPos(_) => Some(()),
-            Marker::FixMap(len) => self.read_sequence(data, u32::from(len) * 2),
-            Marker::FixArray(len) => self.read_sequence(data, u32::from(len)),
-            Marker::FixStr(len) => self.skip_data(data, len.into()),
+    fn read_one_item(&mut self, data: &mut &[u8]) -> Result<(), LenError> {
+        let Some((&byte, rest)) = data.split_first() else {
+            return self.truncated(WIP::NextMarker, 1);
+        };
+        self.position = self.position.checked_add(1).ok_or(LenError::ParseError)?;
+        *data = rest;
+        let header = match Marker::from_u8(byte) {
+            Marker::Reserved => return Err(LenError::ParseError),
+            Marker::FixPos(_) |
+            Marker::FixNeg(_) |
             Marker::Null |
-            Marker::Reserved |
             Marker::False |
-            Marker::True => Some(()),
-            Marker::Str8 |
-            Marker::Str16 |
-            Marker::Str32 |
-            Marker::Bin8 |
-            Marker::Bin16 |
-            Marker::Bin32 |
-            Marker::Array16 |
-            Marker::Array32 |
-            Marker::Map16 |
-            Marker::Map32 => self.read_marker_with_len(data, MarkerLen { marker, buf: [0; 4], has: 0 }),
-            Marker::Ext8 |
-            Marker::Ext16 |
-            Marker::Ext32 => todo!(),
-            Marker::F32 => self.skip_data(data, 4),
-            Marker::F64 => self.skip_data(data, 8),
-            Marker::U8 => self.skip_data(data, 1),
-            Marker::U16 => self.skip_data(data, 2),
-            Marker::U32 => self.skip_data(data, 4),
-            Marker::U64 => self.skip_data(data, 8),
-            Marker::I8 => self.skip_data(data, 1),
-            Marker::I16 => self.skip_data(data, 2),
-            Marker::I32 => self.skip_data(data, 4),
-            Marker::I64 => self.skip_data(data, 8),
-            Marker::FixExt1 |
-            Marker::FixExt2 |
-            Marker::FixExt4 |
-            Marker::FixExt8 |
-            Marker::FixExt16 => todo!(),
-            Marker::FixNeg(_) => Some(()),
+            Marker::True => return Ok(()),
+            Marker::U8 | Marker::I8 => return self.skip_data(data, 1),
+            Marker::U16 | Marker::I16 => return self.skip_data(data, 2),
+            Marker::U32 | Marker::I32 | Marker::F32 => return self.skip_data(data, 4),
+            Marker::U64 | Marker::I64 | Marker::F64 => return self.skip_data(data, 8),
+            Marker::FixMap(len) => MarkerLen::fixed(Kind::Map, len),
+            Marker::FixArray(len) => MarkerLen::fixed(Kind::Array, len),
+            Marker::FixStr(len) => MarkerLen::fixed(Kind::Bytes, len),
+            Marker::FixExt1 => MarkerLen::fixed(Kind::Ext, 1),
+            Marker::FixExt2 => MarkerLen::fixed(Kind::Ext, 2),
+            Marker::FixExt4 => MarkerLen::fixed(Kind::Ext, 4),
+            Marker::FixExt8 => MarkerLen::fixed(Kind::Ext, 8),
+            Marker::FixExt16 => MarkerLen::fixed(Kind::Ext, 16),
+            Marker::Str8 | Marker::Bin8 => MarkerLen::variable(Kind::Bytes, 1),
+            Marker::Str16 | Marker::Bin16 => MarkerLen::variable(Kind::Bytes, 2),
+            Marker::Str32 | Marker::Bin32 => MarkerLen::variable(Kind::Bytes, 4),
+            Marker::Ext8 => MarkerLen::variable(Kind::Ext, 1),
+            Marker::Ext16 => MarkerLen::variable(Kind::Ext, 2),
+            Marker::Ext32 => MarkerLen::variable(Kind::Ext, 4),
+            Marker::Array16 => MarkerLen::variable(Kind::Array, 2),
+            Marker::Array32 => MarkerLen::variable(Kind::Array, 4),
+            Marker::Map16 => MarkerLen::variable(Kind::Map, 2),
+            Marker::Map32 => MarkerLen::variable(Kind::Map, 4),
+        };
+        if matches!(header.kind, Kind::Map | Kind::Array) && self.current.depth >= self.max_depth {
+            return Err(LenError::ParseError);
         }
+        self.read_marker_with_len(data, header)
     }
 
-    fn read_marker_with_len(&mut self, data: &mut &[u8], mut wip: MarkerLen) -> Option<()> {
-        let size = wip.size();
-        debug_assert!(wip.has < size && size > 0 && size <= 4);
-        let dest = &mut wip.buf[0..size as usize];
-        let wanted = dest.len().checked_sub(wip.has as _)?;
-
-        let taken = self.take_bytes(data, wanted as u32);
-        dest[wip.has as usize..][..taken.len()].copy_from_slice(taken);
-        wip.has += taken.len() as u8;
-        if wip.has < size {
-            return self.fail(WIP::MarkerLen(wip));
+    fn read_marker_with_len(&mut self, data: &mut &[u8], mut header: MarkerLen) -> Result<(), LenError> {
+        while header.remaining > 0 {
+            let Some((&byte, rest)) = data.split_first() else {
+                let needed = u32::from(header.remaining);
+                return self.truncated(WIP::MarkerLen(header), needed);
+            };
+            self.position = self.position.checked_add(1).ok_or(LenError::ParseError)?;
+            *data = rest;
+            header.len = (header.len << 8) | u32::from(byte);
+            header.remaining -= 1;
         }
-        let len = match dest.len() {
-            1 => dest[0].into(),
-            2 => u16::from_be_bytes(dest.try_into().unwrap()).into(),
-            4 => u32::from_be_bytes(dest.try_into().unwrap()),
-            _ => {
-                debug_assert!(false);
-                return None;
-            },
+        let len = match header.kind {
+            Kind::Map => header.len.checked_mul(2).ok_or(LenError::ParseError)?,
+            _ => header.len,
         };
         if len >= self.max_len {
-            return self.fail(WIP::LimitExceeded);
+            return Err(LenError::ParseError);
         }
-        match wip.marker {
-            Marker::Bin8 |
-            Marker::Bin16 |
-            Marker::Bin32 |
-            Marker::Str8 |
-            Marker::Str16 |
-            Marker::Str32 => self.skip_data(data, len),
-            Marker::Ext8 |
-            Marker::Ext16 |
-            Marker::Ext32 => todo!(),
-            Marker::Array16 |
-            Marker::Array32 => self.read_sequence(data, len),
-            Marker::Map16 |
-            Marker::Map32 => {
-                if let Some(len) = len.checked_mul(2).filter(|&l| l < self.max_len) {
-                    self.read_sequence(data, len)
-                } else {
-                    self.fail(WIP::LimitExceeded)
+        match header.kind {
+            Kind::Bytes => self.skip_data(data, len),
+            Kind::Ext => self.skip_data(data, len.checked_add(1).ok_or(LenError::ParseError)?),
+            Kind::Array | Kind::Map => {
+                if len != 0 {
+                    if self.current.items_left != 0 {
+                        self.sequences_wip.push(self.current);
+                    }
+                    self.current = Seq { items_left: len, depth: self.current.depth + 1 };
                 }
-            },
-            _ => {
-                debug_assert!(false);
-                None
+                Ok(())
             },
         }
     }
 
-    fn read_sequence(&mut self, data: &mut &[u8], mut items_left: u32) -> Option<()> {
-        let parent_depth = self.current_depth;
-        self.current_depth += 1;
-        if self.current_depth > self.max_depth {
-            return self.fail(WIP::LimitExceeded);
+    fn skip_data(&mut self, data: &mut &[u8], wanted: u32) -> Result<(), LenError> {
+        let taken = data.len().min(wanted as usize);
+        self.position = self.position.checked_add(taken).ok_or(LenError::ParseError)?;
+        *data = &data[taken..];
+        let left = wanted - taken as u32;
+        if left != 0 {
+            return self.truncated(WIP::Data(left), left);
         }
-        while let Some(non_zero) = NonZeroU32::new(items_left) {
-            let position_before_item = self.position;
-            self.read_one_item(data).or_else(|| {
-                self.set_max_position(position_before_item + items_left as usize);
-                self.sequences_wip.push(Seq {
-                    items_left: non_zero,
-                    depth: parent_depth,
-                });
-                None
-            })?;
-            items_left -= 1;
-        }
-        debug_assert!(self.current_depth > 0);
-        self.current_depth = parent_depth;
-        Some(())
+        Ok(())
     }
 
-    fn skip_data(&mut self, data: &mut &[u8], wanted: u32) -> Option<()> {
-        let taken = self.take_bytes(data, wanted);
-        if let Some(bytes_left) = NonZeroU32::new(wanted - taken.len() as u32) {
-            debug_assert!(data.is_empty());
-            self.fail(WIP::Data(Data { bytes_left }))
-        } else {
-            Some(())
-        }
+    fn require(&mut self, bytes: u32) -> Result<(), LenError> {
+        let end = self.position.checked_add(bytes as usize)
+            .and_then(NonZeroUsize::new).ok_or(LenError::ParseError)?;
+        self.max_position = self.max_position.max(end);
+        Ok(())
     }
 
-    fn read_marker(&mut self, data: &mut &[u8]) -> Option<Marker> {
-        let Some((&b, rest)) = data.split_first() else {
-            debug_assert!(data.is_empty());
-            return self.fail(WIP::NextMarker);
-        };
-        self.position += 1;
-        *data = rest;
-        Some(Marker::from_u8(b))
-    }
-
-    fn set_max_position(&mut self, position: usize) {
-        self.max_position = NonZeroUsize::new(self.max_position.get().max(position)).unwrap();
-    }
-
-    /// May return less than requested
-    fn take_bytes<'data>(&mut self, data: &mut &'data [u8], wanted: u32) -> &'data [u8] {
-        let (taken, rest) = data.split_at(data.len().min(wanted as usize));
-        self.position += taken.len();
-        *data = rest;
-        taken
-    }
-
-    #[inline(always)]
-    fn fail<T>(&mut self, wip: WIP) -> Option<T> {
-        debug_assert!(self.wip.is_none());
-        let pos = match self.wip.insert(wip) {
-            WIP::NextMarker => self.position + 1,
-            WIP::Data(Data { bytes_left }) => self.position + bytes_left.get() as usize,
-            WIP::MarkerLen(m) => self.position + (m.size() - m.has) as usize,
-            WIP::LimitExceeded => 0,
-        };
-        self.set_max_position(pos);
-        None
+    fn truncated(&mut self, wip: WIP, needed: u32) -> Result<(), LenError> {
+        self.require(needed)?;
+        self.wip = Some(wip);
+        Err(LenError::Truncated(self.max_position))
     }
 }
 
 enum WIP {
     NextMarker,
-    Data(Data),
+    Data(u32),
     MarkerLen(MarkerLen),
-    LimitExceeded,
+    Invalid,
 }
 
-struct Seq { items_left: NonZeroU32, depth: u16 }
-struct Data { bytes_left: NonZeroU32 }
-struct MarkerLen { marker: Marker, buf: [u8; 4], has: u8 }
+#[derive(Clone, Copy, Default)]
+struct Seq { items_left: u32, depth: u16 }
+
+enum Kind { Bytes, Ext, Array, Map }
+struct MarkerLen { kind: Kind, len: u32, remaining: u8 }
 
 impl MarkerLen {
-    fn size(&self) -> u8 {
-        match self.marker {
-            Marker::Bin8 => 1,
-            Marker::Bin16 => 2,
-            Marker::Bin32 => 4,
-            Marker::Ext8 => 1,
-            Marker::Ext16 => 2,
-            Marker::Ext32 => 4,
-            Marker::Str8 => 1,
-            Marker::Str16 => 2,
-            Marker::Str32 => 4,
-            Marker::Array16 => 2,
-            Marker::Array32 => 4,
-            Marker::Map16 => 2,
-            Marker::Map32 => 4,
-            _ => unimplemented!(),
-        }
+    fn fixed(kind: Kind, len: u8) -> Self {
+        Self { kind, len: len.into(), remaining: 0 }
+    }
+
+    fn variable(kind: Kind, remaining: u8) -> Self {
+        Self { kind, len: 0, remaining }
     }
 }

@@ -18,7 +18,7 @@ mod uint;
 #[cfg(feature = "std")]
 mod est;
 #[cfg(feature = "std")]
-pub use est::{MessageLen, LenError};
+pub use est::{MessageLen, LenError, MessageParseError};
 
 pub use self::dec::{read_f32, read_f64};
 pub use self::ext::{

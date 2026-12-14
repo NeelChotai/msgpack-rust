@@ -1,11 +1,11 @@
 use crate::Marker;
+use std::fmt;
 use std::num::NonZeroUsize;
 
 /// Incremental MessagePack parser that can parse incomplete messages,
 /// and report their estimated total length.
 pub struct MessageLen {
-    /// The last operation interrupted
-    wip: Option<WIP>,
+    wip: WIP,
     /// Max size estimate
     max_position: NonZeroUsize,
     /// Bytes read so far
@@ -19,7 +19,19 @@ pub struct MessageLen {
     max_len: u32,
 }
 
-/// [`MessageLen`] result
+/// A terminal failure from [`MessageLen::end_in_fragment`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MessageParseError;
+
+impl fmt::Display for MessageParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid MessagePack value or parser limit exceeded")
+    }
+}
+
+impl std::error::Error for MessageParseError {}
+
+/// Errors from [`MessageLen::len_of`] and [`MessageLen::incremental_len`].
 #[derive(Debug)]
 pub enum LenError {
     /// The message is truncated, and needs at least this many bytes to parse
@@ -44,7 +56,7 @@ impl MessageLen {
     ///
     /// If you have all MessagePack data in memory already, you can use [`MessageLen::len_of`].
     /// If you're reading data in a streaming fashion, you can feed chunks of data
-    /// to [`MessageLen::incremental_len`].
+    /// to [`Self::incremental_len`] or [`Self::end_in_fragment`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_limits(1024, (u32::MAX as usize).min(isize::MAX as usize / 2))
@@ -66,7 +78,7 @@ impl MessageLen {
             max_depth: max_depth.min(u16::MAX as _) as u16,
             max_len: max_len.min(u32::MAX as _) as u32,
             sequences_wip: Vec::new(),
-            wip: Some(WIP::NextMarker),
+            wip: WIP::NextMarker,
         }
     }
 
@@ -106,40 +118,80 @@ impl MessageLen {
     ///   is a non-recoverable error. Call [`Self::reset`] before parsing a new message.
     pub fn incremental_len(&mut self, mut next_message_fragment: &[u8]) -> Result<usize, LenError> {
         let data = &mut next_message_fragment;
-        let Some(mut wip) = self.wip.take() else {
-            return Ok(self.position);
-        };
-        // Only truncation installs a continuation. Any other error is terminal.
-        self.wip = Some(WIP::Invalid);
-        loop {
-            match wip {
+        let error = loop {
+            let result = match self.wip {
                 WIP::Data(bytes_left) => self.skip_data(data, bytes_left),
                 WIP::MarkerLen(header) => self.read_marker_with_len(data, header),
                 WIP::NextMarker => self.read_one_item(data),
+                WIP::Complete => return Ok(self.position),
                 WIP::Invalid => return Err(LenError::ParseError),
-            }?;
+            };
+            if let Err(error) = result {
+                break error;
+            }
 
             if self.current.items_left == 0 {
                 let Some(parent) = self.sequences_wip.pop() else {
-                    self.wip = None;
+                    self.wip = WIP::Complete;
                     debug_assert!(self.max_position.get() <= self.position);
                     return Ok(self.position);
                 };
                 self.current = parent;
             }
-            self.require(self.current.items_left)?;
+            if let Err(error) = self.require(self.current.items_left) {
+                break error;
+            }
             self.current.items_left -= 1;
-            wip = WIP::NextMarker;
+            self.wip = WIP::NextMarker;
+        };
+        if matches!(error, LenError::ParseError) {
+            self.wip = WIP::Invalid;
+        }
+        Err(error)
+    }
+
+    /// Find the end of one value relative to the start of `fragment`.
+    ///
+    /// `Ok(Some(n))` means the value ends after `n` bytes of this fragment.
+    /// `fragment[n..]` is untouched. `Ok(None)` means the entire fragment was
+    /// consumed and more input is needed. This shares state with
+    /// [`Self::incremental_len`], which instead reports cumulative lengths.
+    ///
+    /// After completion, further calls return `Ok(Some(0))` until [`Self::reset`].
+    ///
+    /// # Errors
+    ///
+    /// Invalid input, exceeded limits or length overflow return [`MessageParseError`]
+    /// until the parser is reset.
+    ///
+    /// ```
+    /// use rmp::decode::{MessageLen, MessageParseError};
+    ///
+    /// let mut parser = MessageLen::new();
+    /// assert_eq!(parser.end_in_fragment(&[0x92, 1])?, None);
+    /// let fragment = [2, 0xc0];
+    /// let end = parser.end_in_fragment(&fragment)?.unwrap();
+    /// assert_eq!(end, 1);
+    /// parser.reset();
+    /// assert_eq!(parser.end_in_fragment(&fragment[end..])?, Some(1));
+    /// # Ok::<(), MessageParseError>(())
+    /// ```
+    pub fn end_in_fragment(&mut self, fragment: &[u8]) -> Result<Option<usize>, MessageParseError> {
+        let start = self.position;
+        match self.incremental_len(fragment) {
+            Ok(end) => Ok(Some(end - start)),
+            Err(LenError::Truncated(_)) => Ok(None),
+            Err(LenError::ParseError) => Err(MessageParseError),
         }
     }
 
-    /// Forget all the state. The next call to `incremental_len` will assume it's the start of a new message.
+    /// Forget the current value. The next fragment starts a new message.
     pub fn reset(&mut self) {
         self.max_position = NonZeroUsize::new(1).unwrap();
         self.position = 0;
         self.current = Seq::default();
         self.sequences_wip.clear();
-        self.wip = Some(WIP::NextMarker);
+        self.wip = WIP::NextMarker;
     }
 
     fn read_one_item(&mut self, data: &mut &[u8]) -> Result<(), LenError> {
@@ -237,7 +289,7 @@ impl MessageLen {
 
     fn truncated(&mut self, wip: WIP, needed: u32) -> Result<(), LenError> {
         self.require(needed)?;
-        self.wip = Some(wip);
+        self.wip = wip;
         Err(LenError::Truncated(self.max_position))
     }
 }
@@ -246,13 +298,16 @@ enum WIP {
     NextMarker,
     Data(u32),
     MarkerLen(MarkerLen),
+    Complete,
     Invalid,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Seq { items_left: u32, depth: u16 }
 
+#[derive(Clone, Copy)]
 enum Kind { Bytes, Ext, Array, Map }
+#[derive(Clone, Copy)]
 struct MarkerLen { kind: Kind, len: u32, remaining: u8 }
 
 impl MarkerLen {

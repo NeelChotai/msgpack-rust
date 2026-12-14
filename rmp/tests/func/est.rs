@@ -1,6 +1,6 @@
 #![cfg(feature = "std")]
 
-use rmp::decode::{LenError, MessageLen};
+use rmp::decode::{LenError, MessageLen, MessageParseError};
 use rmp::encode::*;
 use rmp::Marker;
 
@@ -60,6 +60,10 @@ fn large_length_estimates() {
             Ok(n) => assert!(matches!(result, Err(LenError::Truncated(end)) if end.get() == n)),
             Err(_) => assert!(matches!(result, Err(LenError::ParseError))),
         }
+        parser.reset();
+        assert_eq!(parser.end_in_fragment(&[marker.to_u8()]), Ok(None));
+        let result = parser.end_in_fragment(&len.to_be_bytes());
+        assert_eq!(result, usize::try_from(required).map(|_| None).map_err(|_| MessageParseError));
     }
 }
 
@@ -165,6 +169,12 @@ fn check_boundary(msg: &[u8], depth: usize) {
                 "split {split}: {result:?}");
         }
         assert_eq!(parser.incremental_len(&stream[split..]).unwrap(), msg.len());
+
+        parser.reset();
+        let prefix = parser.end_in_fragment(&stream[..split]).unwrap();
+        assert_eq!(prefix, (split == msg.len()).then_some(split));
+        assert_eq!(parser.end_in_fragment(&stream[split..]), Ok(Some(msg.len() - split)));
+        assert_eq!(parser.end_in_fragment(&[0xc1]), Ok(Some(0)));
     }
     parser.reset();
     for (i, byte) in msg.chunks(1).enumerate() {
@@ -177,6 +187,26 @@ fn check_boundary(msg: &[u8], depth: usize) {
     }
     parser.reset();
     assert_eq!(parser.incremental_len(&stream[msg.len()..]).unwrap(), 1);
+}
+
+#[test]
+fn end_in_fragment_shares_incremental_state() -> Result<(), Box<dyn std::error::Error>> {
+    let mut parser = MessageLen::new();
+    assert_eq!(parser.end_in_fragment(&[])?, None);
+    assert_eq!(parser.incremental_len(&[0xc9]).unwrap_err().len(), 5);
+    for byte in [0, 0, 0, 2, 0xff] {
+        assert_eq!(parser.end_in_fragment(&[byte])?, None);
+        assert_eq!(parser.end_in_fragment(&[])?, None);
+    }
+    assert_eq!(parser.incremental_len(&[0xc1]).unwrap_err().len(), 8);
+    let last = [0xc1, 0xc0, 0xc1];
+    let end = parser.end_in_fragment(&last)?.unwrap();
+    assert_eq!(end, 1);
+    assert_eq!(parser.incremental_len(&[]).unwrap(), 8);
+    assert_eq!(parser.end_in_fragment(&[])?, Some(0));
+    parser.reset();
+    assert_eq!(parser.end_in_fragment(&last[end..])?, Some(1));
+    Ok(())
 }
 
 #[test]
@@ -220,6 +250,11 @@ fn check_invalid(msg: &[u8], depth: usize, len: usize) {
         let next = parser.incremental_len(&[0xc0]);
         assert!(matches!(first, Err(LenError::ParseError)) && matches!(next, Err(LenError::ParseError)),
             "{msg:x?} split {split}: first {first:?}, next {next:?}");
+        assert_eq!(parser.end_in_fragment(&[]), Err(MessageParseError));
+        parser.reset();
+        assert_eq!(parser.end_in_fragment(&msg[..split]), Ok(None));
+        assert_eq!(parser.end_in_fragment(&msg[split..]), Err(MessageParseError));
+        assert!(matches!(parser.incremental_len(&[0xc0]), Err(LenError::ParseError)));
         parser.reset();
         assert_eq!(parser.incremental_len(&[0xc0]).unwrap(), 1);
     }
